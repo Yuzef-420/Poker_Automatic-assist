@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Mine
+02_2_optimization-battle.ipynb
+ai_yaku_hantei.ipynb
+my_yaku_hantei.ipynb
+poker.py
