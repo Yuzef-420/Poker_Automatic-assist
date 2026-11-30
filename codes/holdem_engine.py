@@ -1,7 +1,7 @@
 """テキサスホールデムの1ハンドの進行（ベット・ポット・サイドポット）を管理する。
 
 カードは扱わない（実際のテーブルで配られたものを記録する前提）。
-金額の単位はすべて BB。席番号は 0 = 自分、時計回りに 1, 2, ...
+金額の単位はすべて BB（BB = 1。アプリでは SB だけ変えられる）。席番号は 0 = 自分、時計回りに 1, 2, ...
 
 状態は dict で持ち、関数はその dict を直接書き換える。
 1手戻すときは、呼び出し側で copy.deepcopy したものを保存しておく。
@@ -114,6 +114,12 @@ def pot_total(state):
     return _r(sum(p["committed"] for p in state["players"]))
 
 
+def preflop_amount(state, seat):
+    """その席がプリフロップで出した合計額（ブラインドを含む）。プリフロップ中は今までに出した額。"""
+    p = state["players"][seat]
+    return _r(p.get("preflop", p["committed"]))
+
+
 def pot_collected(state):
     """前のストリートまでに集められたポット（場に出ている今のベットは含まない）。"""
     return _r(sum(p["committed"] - p["bet"] for p in state["players"]))
@@ -207,6 +213,10 @@ def _end_street(state):
             p["last"] = None
     state["current_bet"] = 0.0
     state["min_raise"] = state["bb"]
+    if state["street"] == 0:
+        # プリフロップで出した額を覚えておく（相手のレンジ推定に使う）
+        for p in state["players"]:
+            p["preflop"] = p["committed"]
     state["street"] += 1
 
     can_act = [i for i in alive(state) if not state["players"][i]["allin"]]

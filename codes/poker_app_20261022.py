@@ -3,8 +3,13 @@ import math
 
 import streamlit as st
 import numpy as np
+import pandas as pd
 
 import holdem_engine as E
+from preflop_prob import toSO, fromSO
+from postflop_prob import postflop_prob
+
+
 
 st.set_page_config(page_title="Poker Strategy Advisor", page_icon="♠", layout="wide")
 
@@ -19,6 +24,7 @@ ACTION_COLOR = {
 }
 # チップの額面と色
 CHIP_DENOMS = [(100, "#212529"), (25, "#2f9e44"), (5, "#e03131"), (1, "#f1f3f5"), (0.5, "#4dabf7")]
+BB = 1.0  # 金額はすべて BB 換算（BB = 1 に固定。SB だけ変えられる）
 STACK_STEP = 10.0  # スタック入力の大きい刻み
 BET_STEP = 10.0  # ベット額入力の大きい刻み
 
@@ -33,31 +39,117 @@ CENTER = (50, 48)
 """
 
 
-def get_strategy(hole, board, hero_stack, opponent_stacks, pot, call_amount):
-    win_prob = 0.5   # 仮の勝つ確率。
+def get_strategy(hole, board, hero_stack, opponent_stacks, pot, call_amount, bb, position, opp_num, street,
+                 opp_preflop=None):
+    """
+    hole            : 自分の手札 ["A♠", "T♥"] のような文字列のリスト（10 は "T"。parse_card / to2 でそのまま読める）
+    board           : ボードのカード（0, 3, 4, 5枚）
+    （金額はすべて BB 換算。bb は常に 1.0）
+    hero_stack      : 自分のスタック
+    opponent_stacks : フォールドしていない相手のスタックのリスト
+    pot             : ポット（今のストリートで場に出ているベットも含む）
+    call_amount     : コールに必要な額（0 ならチェックできる）
+    bb              : BB の額
+    position        : 自分のポジション（"BTN", "SB", "BB", "UTG", "CO" など）
+    opp_num         : フォールドしていない相手の人数
+    street          : 0 = プリフロップ, 1 = フロップ, 2 = ターン, 3 = リバー
+    opp_preflop     : フォールドしていない相手それぞれが、プリフロップで出した合計額（BB、ブラインド込み）
+                      opponent_stacks と同じ順番。例: [1.0, 3.0] → 1人目は BB のまま、2人目は 3BB
+                      手動入力のときは分からないので None
+    """
+
+    if opp_num == 0:
+        return "CHECK", 0.0
+
+
+    if street == 0:   # プリフロップ時
+        preflop_prob = pd.read_csv(f"./preflop_probability/opponent-{opp_num}.csv")
+        hand = toSO(hole[0], hole[1])
+        p, equ = preflop_prob[preflop_prob['hand'] == hand].iloc[0][["win-prob", "equity"]]
+
+        if call_amount > 0:  # 自分がコールするのに払わないといけない場合
+            # コールするべきかをkelly基準で求める
+            b = (pot + call_amount * (opp_num - 1)) / call_amount   # ポット額 = 今のポット + 相手 x 全員がコールしたとするとき
+            f = kelly(equ, b)
+            if f < 0:   # 勝率とコール額があっていないため、フォールド
+                return "FOLD", 0.0
+            else:
+                _P = pot + call_amount*(opp_num-1)
+                x = equ*(hero_stack - call_amount) - (1-equ)*(hero_stack + _P) / opp_num
+
+            if x <= call_amount:
+                return "CALL", call_amount
+            else:
+                # 10BB以下で、計算した値が自分のスタックと相手の一番大きいスタック以下の値を出すように
+                return "RAISE", min(max(10*BB, 5*call_amount), call_amount + x, hero_stack, max(opponent_stacks))
+        else:    # 自分がBBのとき、checkができる場合
+            # 最終的なスタックの log の期待値が最大になるベット額 x を求め,
+            # 1BBより大きいならベット、小さいならコール
+            x = equ*hero_stack - (1-equ)*(hero_stack+pot) / opp_num
+            if x >= 1:
+                return "RAISE", min(x, hero_stack, max(opponent_stacks))
+            else:
+                return "CHECK", 0.0
+
+    elif street >= 1:
+        strong = 0.0   # 相手の強さ。すべての手1326個に対して、上位どれくらいを持っているか
+        if opp_preflop is None:
+            strong=1.0
+        else:
+            opp_bet = max(opp_preflop)
+            if opp_bet < 3:
+                strong = 0.50
+            elif opp_bet < 6:
+                strong = 0.25
+            elif opp_bet < 12:
+                strong = 0.10
+            else:
+                strong = 0.05
+
+        p, t, equ = postflop_prob(hole, board, opp_num=opp_num, strong=strong)
+
+        if call_amount > 0:  # 自分がコールするのに払わないといけない場合
+            # コールするべきかをkelly基準で求める
+            b = (pot + call_amount * (opp_num - 1)) / call_amount   # ポット額 = 今のポット + 相手 x 全員がコールしたとするとき
+            f = kelly(equ, b)
+            if f < 0:   # 勝率とコール額があっていないため、フォールド
+                return "FOLD", 0.0
+            else:
+                _P = pot + call_amount*(opp_num-1)
+                x = equ*(hero_stack - call_amount) - (1-equ)*(hero_stack + _P) / opp_num
+
+            if x <= call_amount:
+                return "CALL", call_amount
+            else:
+                # 10BBかポット+ コール額の大きい方以下で、計算した値が自分のスタックと相手の一番大きいスタック以下の値を出すように
+                return "RAISE", min(max(10*BB, pot + call_amount), call_amount + x, hero_stack, max(opponent_stacks))
+        else:    # 自分がBBのとき、checkができる場合
+            # 最終的なスタックの log の期待値が最大になるベット額 x を求め,
+            # 1BBより大きいならベット、小さいならコール
+            x = equ*hero_stack - (1-equ)*(hero_stack+pot) / opp_num
+            if x >= 1:
+                return "RAISE", min(x, pot*2, hero_stack, max(opponent_stacks))
+            else:
+                return "CHECK", 0.0
 
 
 
-    hole_ranks = {c[0] for c in hole}
-    board_ranks = {c[0] for c in board}
-    if call_amount > 0:
-        if hole_ranks & board_ranks:
-            return "CALL", min(call_amount, hero_stack)
-        return "FOLD", 0.0
-    if hole_ranks & board_ranks and opponent_stacks:
-        return "BET", min(pot, hero_stack, max(opponent_stacks))
-    return "CHECK", 0.0
+def kelly(p: float, b: float):
+    """
+    ケリー基準によりどれくらいをベット・コールすべきかを判定する関数
+    """
 
+    return (b*p - (1 - p)) / b
 
 # ---------------------------------------------------------------------------
 # 状態
 # ---------------------------------------------------------------------------
 defaults = {
     "hole": [], "board": [], "target": "hole", "dealer": 0,
-    "hero_stack": 200.0, "sb_amount": 1.0, "bb_amount": 2.0, "pot": 20.0, "call_amount": 0.0, "bet_amount": 0.0, "bulk_stack": 200.0,
+    "hero_stack": 100.0, "sb_amount": 0.5, "pot": 1.5, "call_amount": 0.0, "bet_amount": 0.0, "bulk_stack": 100.0,
     "game": None, "undo": [], "start_stacks": None, "hand_id": 0, "board_shown": 0,
 }
-defaults.update({f"opponent_stack_{i}": 200.0 for i in range(8)})
+defaults.update({f"opponent_stack_{i}": 100.0 for i in range(8)})
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
@@ -150,7 +242,7 @@ def start_hand(num_players, advance_dealer=False):
         clear_cards("all")
     stacks = [ss[k] for k in stack_keys(num_players)]
     ss.start_stacks = stacks
-    ss.game = E.new_hand(stacks, ss.dealer, ss.sb_amount, ss.bb_amount)
+    ss.game = E.new_hand(stacks, ss.dealer, ss.sb_amount, BB)
     ss.dealer = ss.game["dealer"]
     ss.undo = []
     ss.hand_id += 1
@@ -316,7 +408,7 @@ def table_html(seats, dealer, board, hole, pot_center, street, events, board_new
         "</div>",
         f'<div style="margin-top:10px;display:inline-flex;align-items:center;gap:10px;background:rgba(0,0,0,.4);'
         f'color:#ffd166;padding:4px 16px;border-radius:14px;font-weight:800;font-size:20px">'
-        f'{chips_html(pot_center, max_per_col=6, w=16)}<span>POT {pot_center:g}</span></div>',
+        f'{chips_html(pot_center, max_per_col=6, w=16)}<span>POT {pot_center:g} BB</span></div>',
         actor_text,
         "</div>",
     ]
@@ -413,7 +505,7 @@ def table_html(seats, dealer, board, hole, pot_center, street, events, board_new
             f'border-radius:14px;padding:6px 12px;color:#f8f9fa;box-shadow:0 3px 10px rgba(0,0,0,.45);{pulse}">'
             f'<div style="text-align:center;min-width:84px">'
             f'<div style="font-weight:800;font-size:17px;white-space:nowrap">{seat_name(seat)}</div>{pos_html}'
-            f'<div style="font-size:18px;font-weight:800;color:#ffd166">{info["stack"]:g}</div>{note}'
+            f'<div style="font-size:18px;font-weight:800;color:#ffd166">{info["stack"]:g}<span style="font-size:11px;opacity:.8"> BB</span></div>{note}'
             f"</div></div></div>"
         )
 
@@ -447,7 +539,7 @@ def stack_input(name, key, disabled):
         st.button(f"−{STACK_STEP:g}", key=f"{key}_m10", on_click=add_stack, args=(key, -STACK_STEP),
                   width="stretch", help=f"{STACK_STEP:g} 減らす", disabled=disabled)
     with c2:
-        value = st.number_input(f"{name} のスタック", min_value=0.0, step=1.0, key=key,
+        value = st.number_input(f"{name} のスタック（BB）", min_value=0.0, step=1.0, key=key,
                                 label_visibility="collapsed", disabled=disabled)
     with c3:
         st.button(f"＋{STACK_STEP:g}", key=f"{key}_p10", on_click=add_stack, args=(key, STACK_STEP),
@@ -509,11 +601,9 @@ with st.sidebar:
         "⏭ ボタンを進めてリセット" + ("（このハンドは破棄）" if hand_live else ""),
         on_click=reset_hand, args=(num_players,), width="stretch",
     )
-    bl1, bl2 = st.columns(2)
-    with bl1:
-        st.number_input("SB の額", min_value=0.0, step=1.0, key="sb_amount", disabled=hand_live)
-    with bl2:
-        st.number_input("BB の額", min_value=0.0, step=1.0, key="bb_amount", disabled=hand_live)
+    st.number_input("SB（BB 換算。BB は 1 で固定）", min_value=0.0, max_value=BB, step=0.1, format="%.2f",
+                    key="sb_amount", disabled=hand_live)
+    st.caption("金額はすべて BB 換算です（スタック 100 = 100BB）。")
 
     st.divider()
     st.header("💰 スタック")
@@ -522,7 +612,7 @@ with st.sidebar:
 
     b1, b2 = st.columns([1.4, 1], vertical_alignment="bottom")
     with b1:
-        st.number_input("全員のスタックを一括設定", min_value=0.0, step=STACK_STEP, key="bulk_stack",
+        st.number_input("全員のスタックを一括設定（BB）", min_value=0.0, step=STACK_STEP, key="bulk_stack",
                         disabled=hand_live)
     with b2:
         st.button("全員に適用", on_click=apply_bulk_stack, args=(num_players,), width="stretch",
@@ -586,19 +676,26 @@ with panel_col:
         st.subheader("ハンド開始")
         n_live = sum(1 for s in side_stacks if s > 0)
         st.button("🃏 カードを配る（ハンド開始）", on_click=start_hand, args=(num_players,),
-                  type="primary", width="stretch", disabled=n_live < 2 or st.session_state.bb_amount <= 0)
+                  type="primary", width="stretch", disabled=n_live < 2)
         if n_live < 2:
             st.warning("スタックが残っている人が2人以上必要です。")
         st.caption("配るとブラインドが自動で出され、行動する人の順に進みます。"
                    "自分のハンドは下のカード入力からいつでも入れられます。")
 
         with st.expander("手動入力で推奨アクションだけ見る"):
-            pot = st.number_input("アクション直前のポット（相手のベットを含む）", min_value=0.0, step=1.0, key="pot")
-            call_amount = st.number_input("コール必要額", min_value=0.0, step=1.0, key="call_amount")
+            pot = st.number_input("アクション直前のポット（BB、相手のベットを含む）", min_value=0.0, step=1.0, key="pot")
+            call_amount = st.number_input("コール必要額（BB）", min_value=0.0, step=0.5, key="call_amount")
             if call_amount > 0 and call_amount <= side_stacks[0]:
                 st.metric("コールに必要な勝率（サイドポットなし）", f"{call_amount / (pot + call_amount):.1%}")
             if len(hole) == 2 and len(board) in (0, 3, 4, 5):
-                show_strategy(*get_strategy(hole, board, side_stacks[0], side_stacks[1:], pot, call_amount))
+                manual_opp = [s for s in side_stacks[1:] if s > 0]
+                show_strategy(*get_strategy(
+                    hole, board, side_stacks[0], manual_opp, pot, call_amount,
+                    bb=BB,
+                    position=E.seat_positions(side_stacks, st.session_state.dealer).get(0, ""),
+                    opp_num=len(manual_opp),
+                    street={0: 0, 3: 1, 4: 2, 5: 3}[len(board)],
+                ))
             else:
                 st.info("ハンド2枚、ボード0・3・4・5枚を選択すると表示します。")
 
@@ -649,11 +746,21 @@ with panel_col:
         if seat == 0:
             if len(hole) == 2 and len(board) in (0, 3, 4, 5):
                 opp = [q["stack"] for i, q in enumerate(game["players"]) if i != 0 and not q["folded"]]
-                rec = get_strategy(hole, board, p["stack"], opp, E.pot_total(game), info["to_call"])
+                rec = get_strategy(
+                    hole, board, p["stack"], opp, E.pot_total(game), info["to_call"],
+                    bb=BB,
+                    position=game["positions"].get(0, ""),
+                    opp_num=len(opp),
+                    street=min(game["street"], 3),
+                    opp_preflop=[E.preflop_amount(game, i) for i, q in enumerate(game["players"])
+                                 if i != 0 and not q["folded"]],
+                )
                 show_strategy(*rec)
             else:
                 st.info("自分のハンドを入力すると推奨アクションが出ます。")
         rec_name = rec[0] if rec else None
+        if rec_name == "RAISE":   # 推奨が RAISE でも BET/RAISE ボタンに★を付ける
+            rec_name = "BET"
 
         def mark(name, match):
             return ("★ " if rec_name == match else "") + name
@@ -661,7 +768,7 @@ with panel_col:
         # BET / RAISE の額
         if info["can_raise"]:
             word = "BET" if info["is_bet"] else "RAISE"
-            bet_input(f"{word} の額（このラウンドの合計、{info['min_to']:g}〜{info['max_to']:g}）",
+            bet_input(f"{word} の額（BB、このラウンドの合計、{info['min_to']:g}〜{info['max_to']:g}）",
                       waiting_board)
             pot_now = E.pot_total(game)
             sizes = [("MIN", info["min_to"])]
