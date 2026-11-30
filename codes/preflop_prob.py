@@ -130,4 +130,6 @@ def monte(p_card1, p_card2, all_cards, opp_num, N):
     return win_count / float(N), tie_count / float(N), eqi_count / float(N)
 
 
-preflop_prob()
+
+if __name__ == "__main__":
+    preflop_prob()
